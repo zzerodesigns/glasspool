@@ -1,0 +1,934 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Glasspool — Native Three.js r136.0 Water Simulation</title>
+  <meta name="description" content="Glasspool: A self-contained, single-file Three.js r136.0 GPU water, refraction, and projected caustics simulation built for desktop and Android WebGL." />
+  <meta property="og:title" content="Glasspool — Native Three.js r136.0 Water Simulation" />
+  <meta property="og:description" content="A self-contained, single-file Three.js r136.0 GPU water, refraction, and projected caustics simulation built for desktop and Android WebGL." />
+  <meta property="og:type" content="website" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #20242a; touch-action: none; }
+    #hud {
+      position: fixed; top: 14px; left: 16px; color: #eef8ff;
+      font-family: system-ui, sans-serif; font-size: 13px; pointer-events: none;
+      text-shadow: 0 1px 4px rgba(0,0,0,0.65);
+    }
+  </style>
+  <script src="https://unpkg.com/three@0.136.0/build/three.min.js"></script>
+  <script src="https://unpkg.com/three@0.136.0/examples/js/controls/OrbitControls.js"></script>
+</head>
+<body>
+  <div id="hud">Three.js r136.0 Native • Move/click water • Zoom to dive</div>
+
+  <script>
+    // =========================================================================
+    // 1. SHARED SKY GLSL (Trig-free hash for consistent mobile/desktop precision)
+    // =========================================================================
+    const SKY_COMMON_GLSL = `
+      float skyHash(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+      }
+      float skyNoise(vec2 p) {
+        vec2 i = floor(p), f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(skyHash(i), skyHash(i + vec2(1.0, 0.0)), f.x),
+          mix(skyHash(i + vec2(0.0, 1.0)), skyHash(i + vec2(1.0, 1.0)), f.x), f.y
+        );
+      }
+      float skyFbm(vec2 p) {
+        float v = 0.0, a = 0.5;
+        for (int i = 0; i < 5; i++) { v += a * skyNoise(p); p *= 2.1; a *= 0.5; }
+        return v;
+      }
+      vec3 evalProceduralSky(vec3 dir, vec3 sunDir) {
+        vec3 d = normalize(dir);
+        float h = clamp(d.y, -1.0, 1.0);
+        vec3 zenith = vec3(0.04, 0.16, 0.40);
+        vec3 horizon = vec3(0.44, 0.59, 0.76);
+        vec3 ground = vec3(0.24, 0.33, 0.44);
+
+        vec3 sky = h >= 0.0
+          ? mix(horizon, zenith, pow(max(h, 0.0), 0.54))
+          : mix(horizon, ground, pow(max(-h, 0.0), 0.5));
+
+        if (h > 0.01) {
+          vec2 cuv = d.xz / (h + 0.35) * 1.9 + vec2(0.4, -0.2);
+          float n = skyFbm(cuv);
+          float cloud = smoothstep(0.46, 0.72, n);
+          float rim = smoothstep(0.56, 0.86, n);
+          vec3 cloudCol = mix(vec3(0.76, 0.84, 0.92), vec3(1.55, 1.60, 1.68), rim);
+          sky = mix(sky, cloudCol, cloud * smoothstep(0.01, 0.14, h) * 0.88);
+        }
+
+        float sunDot = max(dot(d, normalize(sunDir)), 0.0);
+        sky += vec3(0.95, 0.88, 0.78) * pow(sunDot, 24.0) * 0.35;
+        sky += vec3(2.3, 2.15, 1.9) * smoothstep(0.993, 0.9992, sunDot);
+        return sky;
+      }
+    `;
+
+    // =========================================================================
+    // 2. r136-NATIVE GPU WATER + REFRACTION TARGET
+    // =========================================================================
+    class NativeWaterSimulation {
+      constructor(renderer, { size = 4, resolution = 256, segments = 128, waterLevel = -0.25, sunDir = new THREE.Vector3(-2, 3.5, 0) } = {}) {
+        this.renderer = renderer;
+        this.size = size;
+        this.res = resolution;
+        this.waterLevel = waterLevel;
+        this.sunDir = sunDir.clone().normalize();
+        this.accumulator = 0;
+        this.activeTimer = 10.0;
+        this.plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -waterLevel);
+
+        renderer.extensions.get('EXT_color_buffer_float');
+        renderer.extensions.get('EXT_color_buffer_half_float');
+
+        const hasFloatLinear = renderer.extensions.has('OES_texture_float_linear');
+        const filter = hasFloatLinear ? THREE.LinearFilter : THREE.NearestFilter;
+        const manualFilterDefine = hasFloatLinear ? '' : '#define MANUAL_WATER_FILTER\n';
+
+        const simOpts = {
+          type: THREE.FloatType,
+          format: THREE.RGBAFormat,
+          minFilter: filter,
+          magFilter: filter,
+          generateMipmaps: false,
+          depthBuffer: false,
+          stencilBuffer: false,
+        };
+
+        this.rtA = new THREE.WebGLRenderTarget(resolution, resolution, simOpts);
+        this.rtB = new THREE.WebGLRenderTarget(resolution, resolution, simOpts);
+
+        // UnsignedByteType guarantees hardware LinearFilter on all GPUs (values packed * 0.2)
+        this.causticRT = new THREE.WebGLRenderTarget(resolution * 2, resolution * 2, {
+          type: THREE.UnsignedByteType,
+          format: THREE.RGBAFormat,
+          minFilter: THREE.LinearFilter,
+          magFilter: THREE.LinearFilter,
+          generateMipmaps: false,
+          depthBuffer: false,
+          stencilBuffer: false,
+        });
+
+        const drawSize = new THREE.Vector2();
+        renderer.getDrawingBufferSize(drawSize);
+        this.refractionScale = window.innerWidth < 768 ? 0.85 : 0.65;
+        this.refractionRT = new THREE.WebGLRenderTarget(
+          Math.max(2, Math.floor(drawSize.x * this.refractionScale)),
+          Math.max(2, Math.floor(drawSize.y * this.refractionScale)),
+          {
+            type: THREE.HalfFloatType,
+            minFilter: THREE.LinearFilter,
+            magFilter: THREE.LinearFilter,
+            generateMipmaps: false,
+          }
+        );
+
+        this.simScene = new THREE.Scene();
+        this.simCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+        this.simQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+        this.simScene.add(this.simQuad);
+
+        const baseVert = `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = vec4(position, 1.0);
+          }
+        `;
+
+        // Pass 1: Add drop (highp sampler2D prevents mobile quantization)
+        this.dropMat = new THREE.ShaderMaterial({
+          uniforms: {
+            waterTexture: { value: null },
+            center: { value: new THREE.Vector2() },
+            radius: { value: 0.035 },
+            strength: { value: 0.06 },
+          },
+          vertexShader: baseVert,
+          fragmentShader: `
+            uniform highp sampler2D waterTexture;
+            uniform vec2 center;
+            uniform float radius;
+            uniform float strength;
+            varying vec2 vUv;
+            void main() {
+              vec4 info = texture2D(waterTexture, vUv);
+              float drop = max(0.0, 1.0 - length(center * 0.5 + 0.5 - vUv) / radius);
+              drop = 0.5 - cos(drop * 3.14159265) * 0.5;
+              info.r += drop * strength * 1.5;
+              gl_FragColor = info;
+            }
+          `,
+        });
+
+        // Pass 2: Sharp 4-neighbor 2D Wave equation
+        this.updateMat = new THREE.ShaderMaterial({
+          uniforms: {
+            waterTexture: { value: null },
+            delta: { value: new THREE.Vector2(1 / resolution, 1 / resolution) },
+          },
+          vertexShader: baseVert,
+          fragmentShader: `
+            uniform highp sampler2D waterTexture;
+            uniform vec2 delta;
+            varying vec2 vUv;
+            void main() {
+              vec4 info = texture2D(waterTexture, vUv);
+              vec2 dx = vec2(delta.x, 0.0);
+              vec2 dy = vec2(0.0, delta.y);
+              float avg = (
+                texture2D(waterTexture, vUv - dx).r +
+                texture2D(waterTexture, vUv - dy).r +
+                texture2D(waterTexture, vUv + dx).r +
+                texture2D(waterTexture, vUv + dy).r
+              ) * 0.25;
+
+              float resting = 0.4;
+              float spring = (resting - info.r) * 0.006;
+              info.g += (avg - info.r) * 0.995 + spring;
+              info.g *= 0.995;
+              info.r += info.g * 0.992;
+              info.r = mix(info.r, resting, info.r > resting ? 0.004 : 0.0008);
+              info.r = clamp(info.r, 0.15, 0.65);
+              info.g = clamp(info.g, -0.25, 0.25);
+              gl_FragColor = info;
+            }
+          `,
+        });
+
+        // Pass 3: Smooth Sobel normals (.ba)
+        this.normalMat = new THREE.ShaderMaterial({
+          uniforms: {
+            waterTexture: { value: null },
+            delta: { value: new THREE.Vector2(1 / resolution, 1 / resolution) },
+          },
+          vertexShader: baseVert,
+          fragmentShader: `
+            uniform highp sampler2D waterTexture;
+            uniform vec2 delta;
+            varying vec2 vUv;
+            void main() {
+              vec4 info = texture2D(waterTexture, vUv);
+              vec2 dx = vec2(delta.x, 0.0);
+              vec2 dy = vec2(0.0, delta.y);
+              float h0 = texture2D(waterTexture, vUv - dx - dy).r;
+              float h1 = texture2D(waterTexture, vUv - dy).r;
+              float h2 = texture2D(waterTexture, vUv + dx - dy).r;
+              float h3 = texture2D(waterTexture, vUv - dx).r;
+              float h5 = texture2D(waterTexture, vUv + dx).r;
+              float h6 = texture2D(waterTexture, vUv - dx + dy).r;
+              float h7 = texture2D(waterTexture, vUv + dy).r;
+              float h8 = texture2D(waterTexture, vUv + dx + dy).r;
+
+              float gx = (h2 + 2.0 * h5 + h8 - (h0 + 2.0 * h3 + h6)) * 1.5;
+              float gy = (h6 + 2.0 * h7 + h8 - (h0 + 2.0 * h1 + h2)) * 1.5;
+              vec2 grad = vec2(gx, gy);
+              float gLen = length(grad);
+              vec2 normBA = gLen > 0.0001 ? (grad / gLen) * 0.5 + 0.5 : vec2(0.5);
+              info.ba = mix(vec2(0.5), normBA, smoothstep(0.0, 0.025, gLen));
+              gl_FragColor = info;
+            }
+          `,
+        });
+
+        // Pass 4: Bicubic chromatic caustics (packed * 0.2 into UnsignedByteType)
+        this.causticMat = new THREE.ShaderMaterial({
+          uniforms: {
+            waterTexture: { value: null },
+            chromaticAberration: { value: 0.0085 },
+            time: { value: 0 },
+            simSize: { value: resolution },
+          },
+          vertexShader: baseVert,
+          fragmentShader: `
+            uniform highp sampler2D waterTexture;
+            uniform float chromaticAberration;
+            uniform float time;
+            uniform float simSize;
+            varying vec2 vUv;
+
+            float w0(float a) { return (1.0/6.0) * (a * (a * (-a + 3.0) - 3.0) + 1.0); }
+            float w1(float a) { return (1.0/6.0) * (a * a * (3.0 * a - 6.0) + 4.0); }
+            float w2(float a) { return (1.0/6.0) * (a * (a * (-3.0 * a + 3.0) + 3.0) + 1.0); }
+            float w3(float a) { return (1.0/6.0) * (a * a * a); }
+            float g0(float a) { return w0(a) + w1(a); }
+            float g1(float a) { return w2(a) + w3(a); }
+            float h0(float a) { return -1.0 + w1(a) / (w0(a) + w1(a)); }
+            float h1(float a) { return  1.0 + w3(a) / (w2(a) + w3(a)); }
+
+            vec4 textureBicubic(highp sampler2D tex, vec2 uv) {
+              vec2 texSize = vec2(simSize);
+              vec4 ts = vec4(1.0 / texSize, texSize);
+              uv = uv * ts.zw + 0.5;
+              vec2 iuv = floor(uv);
+              vec2 fuv = fract(uv);
+              vec2 p0 = (vec2(iuv.x + h0(fuv.x), iuv.y + h0(fuv.y)) - 0.5) * ts.xy;
+              vec2 p1 = (vec2(iuv.x + h1(fuv.x), iuv.y + h0(fuv.y)) - 0.5) * ts.xy;
+              vec2 p2 = (vec2(iuv.x + h0(fuv.x), iuv.y + h1(fuv.y)) - 0.5) * ts.xy;
+              vec2 p3 = (vec2(iuv.x + h1(fuv.x), iuv.y + h1(fuv.y)) - 0.5) * ts.xy;
+              return g0(fuv.y) * (g0(fuv.x) * texture2D(tex, p0) + g1(fuv.x) * texture2D(tex, p1)) +
+                     g1(fuv.y) * (g0(fuv.x) * texture2D(tex, p2) + g1(fuv.x) * texture2D(tex, p3));
+            }
+
+            vec3 getCaustic(vec2 uv, float offset) {
+              vec2 dUv = uv + vec2(sin(uv.y * 20.0 + time), cos(uv.x * 20.0 + time)) * 0.001;
+              vec4 s = textureBicubic(waterTexture, dUv + vec2(offset));
+              float c = abs(s.b - s.g);
+              float sharp = smoothstep(0.1, 0.3, c) * (1.0 - smoothstep(0.1, 0.32, c));
+              float glow = smoothstep(0.1, 0.9, c) * 1.5;
+              float val = max(0.5, 0.5 + sharp * 2.0 + glow);
+              val = 0.5 + max(0.0, val - 0.5) * 4.8;
+              return vec3(val * (1.0 + offset * 2.0), val * (1.0 - offset), val * (1.0 - offset * 2.0));
+            }
+
+            void main() {
+              vec3 r = getCaustic(vUv, chromaticAberration);
+              vec3 g = getCaustic(vUv, 0.0);
+              vec3 b = getCaustic(vUv, -chromaticAberration);
+              vec3 col = max(vec3(1.0), vec3(r.r * 1.10, g.g * 0.98, b.b * 1.09) * 1.08);
+              gl_FragColor = vec4(col * 0.2, 1.0);
+            }
+          `,
+        });
+
+        const waterHeightSamplerGLSL = `
+          ${manualFilterDefine}
+          float sampleWaterHeight(highp sampler2D tex, vec2 uv, float texel, float simSize) {
+            #ifdef MANUAL_WATER_FILTER
+              vec2 px = uv * simSize - 0.5;
+              vec2 f = fract(px);
+              vec2 i = (floor(px) + 0.5) * texel;
+              float h00 = texture2D(tex, i).r;
+              float h10 = texture2D(tex, i + vec2(texel, 0.0)).r;
+              float h01 = texture2D(tex, i + vec2(0.0, texel)).r;
+              float h11 = texture2D(tex, i + vec2(texel, texel)).r;
+              return mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+            #else
+              return texture2D(tex, uv).r;
+            #endif
+          }
+        `;
+
+        this.material = new THREE.ShaderMaterial({
+          uniforms: {
+            tWater: { value: this.rtA.texture },
+            tRefraction: { value: this.refractionRT.texture },
+            uTexel: { value: 1 / resolution },
+            uSimSize: { value: resolution },
+            uResolution: { value: drawSize.clone() },
+            uSunDir: { value: this.sunDir },
+            uWaterTint: { value: new THREE.Color('#66e0fa').convertSRGBToLinear() },
+            uDeepColor: { value: new THREE.Color('#09425c').convertSRGBToLinear() },
+            uFogColor: { value: new THREE.Color('#0c4f6b').convertSRGBToLinear() },
+            uFogDensity: { value: 0.0 },
+          },
+          vertexShader: `
+            uniform highp sampler2D tWater;
+            uniform float uTexel;
+            uniform float uSimSize;
+            varying vec2 vUv;
+            varying vec3 vWorldPos;
+            ${waterHeightSamplerGLSL}
+            void main() {
+              vUv = uv;
+              float h = sampleWaterHeight(tWater, uv, uTexel, uSimSize);
+              vec3 transformed = position;
+              transformed.z += (clamp(h, 0.15, 0.65) - 0.4) * 0.85;
+              vec4 worldPos = modelMatrix * vec4(transformed, 1.0);
+              vWorldPos = worldPos.xyz;
+              gl_Position = projectionMatrix * viewMatrix * worldPos;
+            }
+          `,
+          fragmentShader: `
+            uniform highp sampler2D tWater;
+            uniform highp sampler2D tRefraction;
+            uniform float uTexel;
+            uniform float uSimSize;
+            uniform vec2 uResolution;
+            uniform vec3 uSunDir;
+            uniform vec3 uWaterTint;
+            uniform vec3 uDeepColor;
+            uniform vec3 uFogColor;
+            uniform float uFogDensity;
+            varying vec2 vUv;
+            varying vec3 vWorldPos;
+
+            ${waterHeightSamplerGLSL}
+            ${SKY_COMMON_GLSL}
+
+            vec2 clampRefractUv(vec2 baseUv, vec2 deltaUv) {
+              vec2 roomPos = max(vec2(0.001), vec2(0.994) - baseUv);
+              vec2 roomNeg = max(vec2(0.001), baseUv - vec2(0.006));
+              deltaUv.x = deltaUv.x >= 0.0
+                ? roomPos.x * (deltaUv.x / (deltaUv.x + roomPos.x))
+                : -roomNeg.x * ((-deltaUv.x) / (-deltaUv.x + roomNeg.x));
+              deltaUv.y = deltaUv.y >= 0.0
+                ? roomPos.y * (deltaUv.y / (deltaUv.y + roomPos.y))
+                : -roomNeg.y * ((-deltaUv.y) / (-deltaUv.y + roomNeg.y));
+              return baseUv + deltaUv;
+            }
+
+            void main() {
+              float hN = sampleWaterHeight(tWater, vUv + vec2(0.0, uTexel), uTexel, uSimSize);
+              float hS = sampleWaterHeight(tWater, vUv - vec2(0.0, uTexel), uTexel, uSimSize);
+              float hE = sampleWaterHeight(tWater, vUv + vec2(uTexel, 0.0), uTexel, uSimSize);
+              float hW = sampleWaterHeight(tWater, vUv - vec2(uTexel, 0.0), uTexel, uSimSize);
+
+              vec3 N = normalize(vec3((hW - hE) * 95.0, 1.0, (hN - hS) * 95.0));
+              vec3 V = normalize(cameraPosition - vWorldPos);
+              vec3 sun = normalize(uSunDir);
+              float camDist = length(cameraPosition - vWorldPos);
+
+              vec2 baseUv = gl_FragCoord.xy / uResolution;
+              vec3 viewN = normalize((viewMatrix * vec4(N, 0.0)).xyz);
+              float nearFade = smoothstep(0.08, 0.65, camDist);
+
+              vec3 color;
+
+              if (gl_FrontFacing) {
+                vec2 shift = -viewN.xy * 0.095 * nearFade;
+                vec2 uvR = clampRefractUv(baseUv, shift * 0.92);
+                vec2 uvG = clampRefractUv(baseUv, shift);
+                vec2 uvB = clampRefractUv(baseUv, shift * 1.08);
+
+                vec3 refracted = vec3(
+                  texture2D(tRefraction, uvR).r,
+                  texture2D(tRefraction, uvG).g,
+                  texture2D(tRefraction, uvB).b
+                ) * mix(vec3(1.0), uWaterTint, 0.34);
+
+                float cosTheta = clamp(dot(V, N), 0.0, 1.0);
+                float fresnel = 0.03 + 0.75 * pow(max(1.0 - cosTheta, 0.0), 4.2);
+
+                vec3 R = reflect(-V, N);
+                vec3 reflSky = evalProceduralSky(R, sun);
+
+                vec3 H = normalize(V + sun);
+                float spec = pow(max(dot(N, H), 0.0), 300.0) * 2.8;
+
+                color = mix(refracted, reflSky, fresnel) + vec3(1.0, 0.97, 0.9) * spec;
+              } else {
+                vec3 Nu = -N;
+                float cosTheta = clamp(dot(V, Nu), 0.0, 1.0);
+                float sin2 = (1.0 - cosTheta * cosTheta) * (1.333 * 1.333);
+                float tir = smoothstep(0.92, 1.02, sin2);
+
+                vec2 shift = viewN.xy * 0.09 * nearFade;
+                vec2 uvWin = clampRefractUv(baseUv, shift);
+                vec3 windowCol = texture2D(tRefraction, uvWin).rgb * vec3(0.75, 0.95, 1.0);
+
+                vec3 tirReflect = mix(uDeepColor, texture2D(tRefraction, clampRefractUv(baseUv, -shift * 0.6)).rgb * 0.65, 0.45);
+                color = mix(windowCol, tirReflect, tir);
+              }
+
+              if (uFogDensity > 0.0001) {
+                float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * camDist * camDist);
+                color = mix(color, uFogColor, clamp(fogFactor, 0.0, 1.0));
+              }
+
+              gl_FragColor = vec4(color, 1.0);
+              #include <tonemapping_fragment>
+              #include <encodings_fragment>
+            }
+          `,
+          transparent: false,
+          depthWrite: true,
+          side: THREE.DoubleSide,
+        });
+
+        const geo = new THREE.PlaneGeometry(size - 0.01, size - 0.01, segments, segments);
+        this.mesh = new THREE.Mesh(geo, this.material);
+        this.mesh.rotation.x = -Math.PI / 2;
+        this.mesh.position.y = waterLevel;
+        this.mesh.renderOrder = 1;
+
+        const initMat = new THREE.ShaderMaterial({
+          vertexShader: baseVert,
+          fragmentShader: `void main() { gl_FragColor = vec4(0.4, 0.0, 0.5, 0.5); }`,
+        });
+        this._renderPass(initMat, this.rtA);
+        this._renderPass(initMat, this.rtB);
+        initMat.dispose();
+      }
+
+      onResize() {
+        const drawSize = new THREE.Vector2();
+        this.renderer.getDrawingBufferSize(drawSize);
+        this.material.uniforms.uResolution.value.copy(drawSize);
+        this.refractionScale = window.innerWidth < 768 ? 0.85 : 0.65;
+        this.refractionRT.setSize(
+          Math.max(2, Math.floor(drawSize.x * this.refractionScale)),
+          Math.max(2, Math.floor(drawSize.y * this.refractionScale))
+        );
+      }
+
+      captureRefraction(scene, camera) {
+        const prevShadowAuto = this.renderer.shadowMap.autoUpdate;
+        this.renderer.shadowMap.autoUpdate = false;
+        this.mesh.visible = false;
+        this.renderer.setRenderTarget(this.refractionRT);
+        this.renderer.render(scene, camera);
+        this.renderer.setRenderTarget(null);
+        this.mesh.visible = true;
+        this.renderer.shadowMap.autoUpdate = prevShadowAuto;
+      }
+
+      _renderPass(material, target) {
+        const prev = this.renderer.getRenderTarget();
+        this.simQuad.material = material;
+        this.renderer.setRenderTarget(target);
+        this.renderer.render(this.simScene, this.simCam);
+        this.renderer.setRenderTarget(prev);
+      }
+
+      _swap() {
+        [this.rtA, this.rtB] = [this.rtB, this.rtA];
+      }
+
+      addDropNormalized(nx, ny, radius = 0.035, strength = 0.06) {
+        this.activeTimer = 10.0;
+        this.dropMat.uniforms.center.value.set(nx, ny);
+        this.dropMat.uniforms.radius.value = radius * (0.9 + Math.random() * 0.2);
+        this.dropMat.uniforms.strength.value = strength * (0.9 + Math.random() * 0.2);
+        this.dropMat.uniforms.waterTexture.value = this.rtA.texture;
+        this._renderPass(this.dropMat, this.rtB);
+        this._swap();
+      }
+
+      addDropWorld(worldX, worldZ, radius = 0.035, strength = 0.06) {
+        const half = this.size * 0.5;
+        const nx = worldX / half;
+        const ny = -worldZ / half;
+        if (Math.abs(nx) <= 1 && Math.abs(ny) <= 1) {
+          this.addDropNormalized(nx, ny, radius, strength);
+        }
+      }
+
+      update(time, dt) {
+        if (this.activeTimer <= 0) return;
+        this.activeTimer -= dt;
+
+        this.accumulator = Math.min(this.accumulator + dt, 0.05);
+        const fixedStep = 1 / 185;
+        let stepped = false;
+
+        while (this.accumulator >= fixedStep) {
+          this.updateMat.uniforms.waterTexture.value = this.rtA.texture;
+          this._renderPass(this.updateMat, this.rtB);
+          this._swap();
+          this.accumulator -= fixedStep;
+          stepped = true;
+        }
+
+        if (stepped) {
+          this.normalMat.uniforms.waterTexture.value = this.rtA.texture;
+          this._renderPass(this.normalMat, this.rtB);
+          this._swap();
+
+          this.causticMat.uniforms.time.value = time;
+          this.causticMat.uniforms.waterTexture.value = this.rtA.texture;
+          this._renderPass(this.causticMat, this.causticRT);
+
+          this.material.uniforms.tWater.value = this.rtA.texture;
+        }
+      }
+
+      get causticTexture() {
+        return this.causticRT.texture;
+      }
+    }
+
+    // =========================================================================
+    // 3. PROJECTED CAUSTICS ON ALL 4 WALLS + FLOOR
+    // =========================================================================
+    function applyProjectedCaustics(mat, water, poolSize) {
+      mat.onBeforeCompile = (shader) => {
+        shader.uniforms.uCausticMap = { value: water.causticTexture };
+        shader.uniforms.uWaterLevel = { value: water.waterLevel };
+        shader.uniforms.uPoolSize = { value: poolSize };
+        shader.uniforms.uSunDir = { value: water.sunDir };
+
+        shader.vertexShader = shader.vertexShader
+          .replace(
+            '#include <common>',
+            `#include <common>
+             varying vec3 vCausticWorldPos;`
+          )
+          .replace(
+            '#include <project_vertex>',
+            `#include <project_vertex>
+             vCausticWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+          );
+
+        shader.fragmentShader = shader.fragmentShader
+          .replace(
+            '#include <common>',
+            `#include <common>
+             uniform highp sampler2D uCausticMap;
+             uniform float uWaterLevel;
+             uniform float uPoolSize;
+             uniform vec3 uSunDir;
+             varying vec3 vCausticWorldPos;`
+          )
+          .replace(
+            '#include <lights_fragment_end>',
+            `#include <lights_fragment_end>
+             if (vCausticWorldPos.y < uWaterLevel) {
+               float tHit = (uWaterLevel - vCausticWorldPos.y) / max(uSunDir.y, 0.35);
+               vec2 hitXZ = vCausticWorldPos.xz + uSunDir.xz * tHit;
+               vec2 cUv = clamp(vec2(hitXZ.x / uPoolSize + 0.5, 0.5 - hitXZ.y / uPoolSize), 0.005, 0.995);
+               float depthFade = smoothstep(0.0, 0.12, uWaterLevel - vCausticWorldPos.y);
+               vec3 causticSample = texture2D(uCausticMap, cUv).rgb * 5.0;
+               vec3 causticCol = mix(vec3(1.0), max(vec3(1.0), causticSample), depthFade);
+               reflectedLight.directDiffuse *= causticCol;
+               reflectedLight.indirectDiffuse *= mix(vec3(1.0), causticCol, 0.65);
+             }`
+          );
+      };
+    }
+
+    // =========================================================================
+    // 4. PROCEDURAL SKYBOX + ONE-TIME PMREM IBL
+    // =========================================================================
+    function createSkyAndEnv(renderer, sunDir) {
+      const skyGeo = new THREE.SphereGeometry(400, 32, 16);
+      const skyMat = new THREE.ShaderMaterial({
+        uniforms: { uSunDir: { value: sunDir.clone().normalize() } },
+        vertexShader: `
+          varying vec3 vDir;
+          void main() {
+            vDir = normalize(position);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uSunDir;
+          varying vec3 vDir;
+          ${SKY_COMMON_GLSL}
+          void main() {
+            gl_FragColor = vec4(evalProceduralSky(vDir, uSunDir), 1.0);
+            #include <tonemapping_fragment>
+            #include <encodings_fragment>
+          }
+        `,
+        side: THREE.BackSide,
+        depthWrite: false,
+      });
+
+      const envScene = new THREE.Scene();
+      const envSkyMat = skyMat.clone();
+      envSkyMat.fragmentShader = `
+        uniform vec3 uSunDir;
+        varying vec3 vDir;
+        ${SKY_COMMON_GLSL}
+        void main() { gl_FragColor = vec4(evalProceduralSky(vDir, uSunDir), 1.0); }
+      `;
+      envScene.add(new THREE.Mesh(skyGeo, envSkyMat));
+
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const envRT = pmrem.fromScene(envScene, 0.015);
+      pmrem.dispose();
+      envSkyMat.dispose();
+
+      return { skyGeo, skyMat, envTex: envRT.texture };
+    }
+
+    function createTileTextures() {
+      const size = 256;
+      const c = document.createElement('canvas');
+      const r = document.createElement('canvas');
+      const n = document.createElement('canvas');
+      c.width = c.height = r.width = r.height = n.width = n.height = size;
+
+      const ctx = c.getContext('2d');
+      const rctx = r.getContext('2d');
+      const nctx = n.getContext('2d');
+
+      ctx.fillStyle = '#12384c';
+      ctx.fillRect(0, 0, size, size);
+      rctx.fillStyle = '#e0e0e0';
+      rctx.fillRect(0, 0, size, size);
+      nctx.fillStyle = 'rgb(128,128,255)';
+      nctx.fillRect(0, 0, size, size);
+
+      for (let y = 0; y < 8; y++) {
+        for (let x = 0; x < 8; x++) {
+          const px = x * 32, py = y * 32;
+          const lum = 28 + Math.floor(Math.random() * 20);
+          const hue = 194 + Math.floor(Math.random() * 14);
+          ctx.fillStyle = `hsl(${hue}, 58%, ${lum}%)`;
+          ctx.fillRect(px + 2, py + 2, 28, 28);
+
+          rctx.fillStyle = '#505050';
+          rctx.fillRect(px + 2, py + 2, 28, 28);
+
+          nctx.fillStyle = 'rgb(128,175,255)'; nctx.fillRect(px + 2, py + 2, 28, 2);
+          nctx.fillStyle = 'rgb(128,80,255)';  nctx.fillRect(px + 2, py + 28, 28, 2);
+          nctx.fillStyle = 'rgb(80,128,255)';  nctx.fillRect(px + 2, py + 2, 2, 28);
+          nctx.fillStyle = 'rgb(175,128,255)'; nctx.fillRect(px + 28, py + 2, 2, 28);
+        }
+      }
+
+      const makeTex = (canvas, srgb = false) => {
+        const tex = new THREE.CanvasTexture(canvas);
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+        tex.repeat.set(3, 1.5);
+        if (srgb) tex.encoding = THREE.sRGBEncoding;
+        return tex;
+      };
+
+      const colorTex = makeTex(c, true);
+      const roughTex = makeTex(r);
+      const normalTex = makeTex(n);
+
+      const floorColorTex = colorTex.clone();
+      const floorRoughTex = roughTex.clone();
+      const floorNormalTex = normalTex.clone();
+      [floorColorTex, floorRoughTex, floorNormalTex].forEach((t) => {
+        t.repeat.set(3, 3);
+        t.needsUpdate = true;
+      });
+
+      return { colorTex, roughTex, normalTex, floorColorTex, floorRoughTex, floorNormalTex };
+    }
+
+    // =========================================================================
+    // 5. SCENE SETUP
+    // =========================================================================
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.outputEncoding = THREE.sRGBEncoding;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.95;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const sunPos = new THREE.Vector3(-4, 7, -1);
+    const { skyGeo, skyMat, envTex } = createSkyAndEnv(renderer, sunPos);
+    scene.environment = envTex;
+
+    const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+    skyMesh.renderOrder = -1000;
+    scene.add(skyMesh);
+
+    const underwaterColor = new THREE.Color('#0c4f6b');
+    scene.fog = new THREE.FogExp2(underwaterColor, 0.002);
+
+    const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.05, 1000);
+    camera.position.set(-4, 2.5, -4);
+
+    const controls = new THREE.OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.25;
+    controls.target.set(0, -1.4, 0);
+    controls.minDistance = 1.1;
+    controls.maxDistance = 7.5;
+
+    const POOL_SIZE = 4;
+    const POOL_DEPTH = 2;
+    const water = new NativeWaterSimulation(renderer, {
+      size: POOL_SIZE,
+      resolution: 256,
+      segments: 128,
+      waterLevel: -0.25,
+      sunDir: sunPos,
+    });
+    scene.add(water.mesh);
+
+    scene.add(new THREE.AmbientLight(0x404040, 0.48));
+    scene.add(new THREE.HemisphereLight(0xdff4ff, 0x1b4f72, 0.48));
+
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.12);
+    dirLight.position.copy(sunPos);
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.set(1024, 1024);
+    dirLight.shadow.bias = -0.0004;
+    dirLight.shadow.camera.left = -3.5;
+    dirLight.shadow.camera.right = 3.5;
+    dirLight.shadow.camera.top = 3.5;
+    dirLight.shadow.camera.bottom = -3.5;
+    dirLight.shadow.camera.near = 0.5;
+    dirLight.shadow.camera.far = 20;
+    scene.add(dirLight);
+
+    const { colorTex, roughTex, normalTex, floorColorTex, floorRoughTex, floorNormalTex } = createTileTextures();
+
+    const wallTileMat = new THREE.MeshStandardMaterial({
+      map: colorTex,
+      roughnessMap: roughTex,
+      normalMap: normalTex,
+      normalScale: new THREE.Vector2(0.35, 0.35),
+      color: '#9bb4c4',
+      roughness: 0.55,
+      metalness: 0.05,
+    });
+    applyProjectedCaustics(wallTileMat, water, POOL_SIZE);
+
+    const floorMat = new THREE.MeshStandardMaterial({
+      map: floorColorTex,
+      roughnessMap: floorRoughTex,
+      normalMap: floorNormalTex,
+      normalScale: new THREE.Vector2(0.3, 0.3),
+      color: '#5c6b75',
+      roughness: 0.68,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
+    });
+    applyProjectedCaustics(floorMat, water, POOL_SIZE);
+
+    const waterWallMat = new THREE.MeshBasicMaterial({
+      color: '#0e7490',
+      transparent: true,
+      opacity: 0.1,
+      side: THREE.BackSide,
+      depthWrite: false,
+    });
+
+    const poolGroup = new THREE.Group();
+    poolGroup.position.y = -1;
+    const wallSpecs = [
+      { pos: [0, 0,  2], rot: [0, Math.PI, 0] },
+      { pos: [0, 0, -2], rot: [0, 0, 0] },
+      { pos: [-2, 0, 0], rot: [0, Math.PI / 2, 0] },
+      { pos: [ 2, 0, 0], rot: [0, -Math.PI / 2, 0] },
+    ];
+    for (const w of wallSpecs) {
+      const tileWall = new THREE.Mesh(new THREE.PlaneGeometry(4, 2), wallTileMat);
+      tileWall.position.set(...w.pos);
+      tileWall.rotation.set(...w.rot);
+      tileWall.receiveShadow = true;
+      poolGroup.add(tileWall);
+
+      const glassWall = new THREE.Mesh(new THREE.PlaneGeometry(4, 1.75), waterWallMat);
+      glassWall.position.set(w.pos[0], -0.125, w.pos[2]);
+      glassWall.rotation.set(...w.rot);
+      glassWall.renderOrder = 2;
+      poolGroup.add(glassWall);
+    }
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), floorMat);
+    floor.rotation.x = -Math.PI / 2;
+    floor.position.y = -1;
+    floor.receiveShadow = true;
+    poolGroup.add(floor);
+    scene.add(poolGroup);
+
+    const swimmerMat = new THREE.MeshStandardMaterial({ color: '#9ec4d8', roughness: 0.38, metalness: 0.12 });
+    applyProjectedCaustics(swimmerMat, water, POOL_SIZE);
+    const swimmer = new THREE.Mesh(new THREE.TorusKnotGeometry(0.26, 0.085, 72, 12), swimmerMat);
+    swimmer.position.set(0, -1.2, 0);
+    swimmer.castShadow = true;
+    swimmer.receiveShadow = true;
+    scene.add(swimmer);
+
+    // =========================================================================
+    // 6. INPUT & LOOP (Full v12 drop power & responsiveness)
+    // =========================================================================
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+    const hitPoint = new THREE.Vector3();
+    const lastHit = new THREE.Vector2();
+    let hasLastHit = false;
+
+    function rippleAtPointer(e, isClick = false) {
+      pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+      pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+
+      if (raycaster.ray.intersectPlane(water.plane, hitPoint)) {
+        const { x, z } = hitPoint;
+        if (Math.abs(x) <= POOL_SIZE * 0.5 && Math.abs(z) <= POOL_SIZE * 0.5) {
+          if (isClick) {
+            water.addDropWorld(x, z, 0.055, 0.12);
+          } else if (hasLastHit) {
+            const dx = x - lastHit.x;
+            const dz = z - lastHit.y;
+            const dist = Math.hypot(dx, dz);
+            if (dist > 0.002) {
+              const steps = Math.min(4, Math.max(1, Math.ceil(dist / 0.12)));
+              const radius = Math.min(0.045, 0.025 + dist * 0.04);
+              const strength = Math.min(0.085, 0.04 + dist * 0.14);
+              for (let i = 1; i <= steps; i++) {
+                const t = i / steps;
+                water.addDropWorld(lastHit.x + dx * t, lastHit.y + dz * t, radius, strength);
+              }
+            }
+          }
+          lastHit.set(x, z);
+          hasLastHit = true;
+          return;
+        }
+      }
+      hasLastHit = false;
+    }
+
+    window.addEventListener('pointermove', (e) => rippleAtPointer(e, false));
+    window.addEventListener('pointerdown', (e) => rippleAtPointer(e, true));
+
+    for (let i = 0; i < 6; i++) {
+      water.addDropNormalized(Math.random() * 2 - 1, Math.random() * 2 - 1, 0.05, 0.09);
+    }
+
+    setInterval(() => {
+      water.addDropNormalized(Math.random() * 2 - 1, Math.random() * 2 - 1, 0.032, 0.055);
+    }, 1200);
+
+    const clock = new THREE.Clock();
+    let prevSwimmerY = -1;
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = clock.getDelta();
+      const t = clock.elapsedTime;
+
+      skyMesh.position.copy(camera.position);
+
+      swimmer.position.x = Math.cos(t * 0.9) * 0.9;
+      swimmer.position.z = Math.sin(t * 0.9) * 0.9;
+      swimmer.position.y = -0.95 + Math.sin(t * 1.8) * 0.45;
+      swimmer.rotation.y = -t * 0.9;
+
+      if (swimmer.position.y > -0.58) {
+        const speedY = Math.abs(swimmer.position.y - prevSwimmerY);
+        water.addDropWorld(swimmer.position.x, swimmer.position.z, 0.048, 0.03 + speedY * 1.8);
+      }
+      prevSwimmerY = swimmer.position.y;
+
+      const insideXZ = Math.abs(camera.position.x) < 2 && Math.abs(camera.position.z) < 2;
+      const inDepthRange = insideXZ && camera.position.y < water.waterLevel && camera.position.y > -POOL_DEPTH;
+      const depthBelow = inDepthRange ? Math.min(1, (water.waterLevel - camera.position.y) / 0.25) : 0;
+
+      scene.fog.density = 0.002 + depthBelow * 0.22;
+      water.material.uniforms.uFogDensity.value = scene.fog.density;
+      skyMesh.visible = depthBelow < 0.25;
+      scene.background = underwaterColor;
+
+      water.update(t, dt);
+      controls.update();
+
+      water.captureRefraction(scene, camera);
+      renderer.render(scene, camera);
+    }
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      water.onResize();
+    });
+
+    animate();
+  </script>
+</body>
+</html>
